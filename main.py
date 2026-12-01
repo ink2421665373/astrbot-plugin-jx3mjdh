@@ -166,6 +166,21 @@ STRENGTH_VALUES = {"输出", "治疗", "组排", "单排", "全部", "dps", "DPS
 SCORE_ARG = re.compile(
     r"(?:[0-9]{3,4}\s*分?\s*(?:以上|\+|＋)|[0-9]{3,4}\s*[-–到]\s*[0-9]{3,4}\s*分?)"
 )
+TEXT_TOOL_CALL = re.compile(
+    r"mingjian_query\s*\{\s*action\s*[:=]\s*[\"']?([^,\"'}\s]+)[\"']?\s*,\s*"
+    r"args\s*[:=]\s*\[([^\]]*)\]",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_text_tool_call(text: str) -> tuple[str, list[str]] | None:
+    """识别模型以纯文本形式输出的工具调用，例如 default_api:mingjian_query{action:排行,args:[气纯]}。"""
+    match = TEXT_TOOL_CALL.search(text or "")
+    if not match:
+        return None
+    action = match.group(1).strip().strip("\"'")
+    args = [part.strip().strip("\"'") for part in match.group(2).split(",")]
+    return action, [part for part in args if part]
 
 
 def is_score_arg(value: str) -> bool:
@@ -214,7 +229,7 @@ DIGEST_TOOL_HINT = (
 )
 CHAT_DIGEST_USED = "astrbot_plugin_mingjian.chat_digest_used"
 CHAT_TOOL_COUNT = "astrbot_plugin_mingjian.chat_tool_count"
-PLUGIN_VERSION = "0.2.81"
+PLUGIN_VERSION = "0.2.82"
 QUERY_STATS = {"tool": 0, "retry": 0, "text": 0, "fail": 0}
 LAST_STAGE: dict[tuple[str, str, str], tuple[str, float]] = {}
 LAST_QUERY_AT: dict[tuple[str, str, str], float] = {}
@@ -725,7 +740,7 @@ class BareCommand(filter.CustomFilter):
         return bare_command_args(event) is not None
 
 
-@register("astrbot_plugin_mingjian", "Codex", "剑网三名剑大会数据查询与图卡", "0.2.81")
+@register("astrbot_plugin_mingjian", "Codex", "剑网三名剑大会数据查询与图卡", "0.2.82")
 class Mingjian(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -1156,9 +1171,32 @@ class Mingjian(Star):
             if isinstance(request.func_tool, ToolSet):
                 request.func_tool = ToolSet([tool])
 
-    @filter.on_llm_response()
+    @filter.on_llm_response(priority=100000)
     async def retry_query_tool(self, event: AstrMessageEvent, response: LLMResponse | None):
         """明确的名剑排行或心法强度请求漏调工具时，让当前模型补选一次。"""
+        text = normalize("NFKC", event.get_message_str().strip())
+        response_text = (response.completion_text or "") if response is not None else ""
+        text_call = parse_text_tool_call(response_text)
+        if text_call is not None and response is not None and not response.tools_call_name:
+            action, raw_args = text_call
+            action = canonical_action(action)
+            args = normalize_args(action, raw_args, text) if action in QUERY_ACTIONS else None
+            valid = (action in QUERY_ACTIONS and args is not None
+                     and valid_chat_args([value.strip() for value in args])
+                     and (action not in {"名剑帮助", "名剑流程"} or not args))
+            if valid:
+                args = [value.strip() for value in args]
+                logger.info(f"名剑识别到文本形式工具调用 动作={action} 参数={args}")
+                response.result_chain = None
+                response.completion_text = ""
+                event.set_extra("mingjian_stage", "文本工具调用")
+                async for _ in self.mingjian_query(event, action, args):
+                    pass
+                return
+            logger.warning(f"名剑文本形式工具调用参数无效 动作={action} 参数={raw_args}")
+            response.result_chain = None
+            response.completion_text = "名剑查询没有正确生成，请再发一次或直接发送「排行 气纯」。"
+            return
         if (event.get_extra("mingjian_multi") and event.get_extra(CHAT_TOOL_USED)
                 and response is not None and response.role == "assistant" and not response.tools_call_name):
             response.result_chain = None
@@ -1168,12 +1206,15 @@ class Mingjian(Star):
         if not isinstance(retry_request, dict):
             if (response is not None and response.role == "assistant" and not response.tools_call_name
                     and not response.result_chain and not (response.completion_text or "").strip()):
-                text = normalize("NFKC", event.get_message_str().strip())
                 if CHAT_QUERY_TOPIC.search(text) and not chat_only(text):
                     logger.info("名剑数据查询返回空回复，补充提示。")
                     response.completion_text = "本次没有生成查询结果，可以发送 /剑三 或 /名剑帮助 重新查询。"
             return
-        text = normalize("NFKC", event.get_message_str().strip())
+        if response is not None and not response.tools_call_name:
+            logger.info(
+                f"名剑响应检查 停止={event.is_stopped()} 已用={bool(event.get_extra(CHAT_TOOL_USED))} "
+                f"中止={bool(event.get_extra('agent_user_aborted') or event.get_extra('agent_stop_requested'))}"
+            )
         if query_retry_finished(event):
             event.set_extra(QUERY_RETRY_REQUEST, None)
             return
@@ -1301,6 +1342,19 @@ class Mingjian(Star):
                 f"{prefix}，没有生成图卡。"
                 f"可以直接发送「{actions[0]}」开头的指令、{command}，或再发一次。"
             )
+
+    @filter.on_decorating_result(priority=100000)
+    async def strip_text_tool_call(self, event: AstrMessageEvent):
+        """兜底：别把模型以纯文本写出的工具调用原样发到群里。"""
+        result = event.get_result()
+        chain = getattr(result, "chain", None) if result is not None else None
+        if not chain:
+            return
+        for component in chain:
+            text = getattr(component, "text", "")
+            if text and TEXT_TOOL_CALL.search(text):
+                component.text = "名剑查询没有正确生成，请再发一次或直接发送「排行 气纯」。"
+                logger.warning("名剑已拦截文本形式的工具调用")
 
     async def _text_route(self, event: AstrMessageEvent, text: str) -> tuple[str, list[str]] | None:
         """工具调用失败后，用普通文本 JSON 再解析一次意图，覆盖全部动作。"""
